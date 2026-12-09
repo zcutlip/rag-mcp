@@ -1,5 +1,5 @@
 {
-  "enabled": true,
+  "enabled": false,
   "mode": "steer",
   "workflow": "spec-scaffold-red-green-docs-finish",
   "version": 1,
