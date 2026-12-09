@@ -166,8 +166,10 @@ Renames a git tag while preserving annotations.
 
 ### `scripts/run-tests.sh`
 
-Runs pytest with automatic virtualenv initialization
-(`~/.virtualenvs/rag-mcp`). Used internally by `finish` and `release` as
+Runs pytest with automatic virtualenv initialization: a project-local
+`.venv` in the checkout when present (a feature worktree keeps its own, so
+the gate runs against the worktree's code), else the shared
+`~/.virtualenvs/rag-mcp`. Used internally by `finish` and `release` as
 the test gate. Hard-fails if the virtualenv doesn't exist. The
 `--skip-tests`/`--skip-changelog` flags on `finish`/`release` exist for
 direct user invocation — agents must never pass them.

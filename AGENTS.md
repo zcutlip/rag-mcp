@@ -88,7 +88,7 @@ python -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run tests (activates ~/.virtualenvs/rag-mcp; never run pytest directly)
+# Run tests (project-local .venv if present, else ~/.virtualenvs/rag-mcp; never run pytest directly)
 ./scripts/run-tests.sh [pytest args]       # e.g. ./scripts/run-tests.sh -q
 # Lint/format (pre-commit hooks: flake8, autopep8, isort, pyupgrade, shellcheck)
 pre-commit run --all-files
@@ -215,6 +215,9 @@ Global TOML keys: `[embeddings] host`/`model`. Project TOML keys: `[embeddings]`
 ./scripts/run-tests.sh -v                    # verbose output
 ./scripts/run-tests.sh tests/test_server.py  # specific module
 ```
+`run-tests.sh` prefers a project-local `.venv` in the checkout over the
+shared `~/.virtualenvs/rag-mcp`, so a feature worktree's own venv is what
+tests its code (see Unattended Workflow below).
 Agents delegate test runs to the test subagent, passing the command in plain form.
 
 **Coverage expectations:** Tests enforce contracts around:
@@ -249,6 +252,7 @@ Agents delegate test runs to the test subagent, passing the command in plain for
 - **Stop gates:** User-held review checkpoints. After each substantive stage, stop for user review/approval. Final review and commit are performed by the user.
 - **No commits:** Unless you are the @commit agent, never commit, push, or stage-then-commit. Automated checks and delegate reports do not constitute user approval.
 - **Delegation tiers:** @lint and @commit are specialists and receive outcomes only — @commit is never without being explicitly directed by the user. @coder and @explore are generalists and may receive precise specifications.
+- **Unattended variant:** An opt-in unattended in-branch loop for feature/fix work is defined below (Unattended Workflow). It starts only on your explicit direction and overrides only the stop gates and the per-phase/per-commit approvals; everything else in this section stands.
 
 ## Issue Branch Workflow
 
@@ -262,7 +266,83 @@ The suite is the shared `repo-mgmt-scripts` submodule, referenced via symlinks i
 - **Finishing and merging:** `scripts/issue-branch finish` — runs tests, promotes the changelog, merges `--no-ff` into `main`, and tags; there is no separate manual merge
 - **Cutting a release without an issue:** `scripts/issue-branch release` (main-only; never mutates the version — bump the version in `src/rag_mcp/__about__.py` first if needed)
 - **Checking status:** `scripts/issue-branch status`
-- **Agent boundaries:** create/switch local branches only; never push; never pass `--skip-tests`/`--skip-changelog`; the helper's commits are user-directed
+- **Agent boundaries:** create/switch local branches and local feature worktrees only; never push; never pass `--skip-tests`/`--skip-changelog`; the helper's commits are user-directed
 - **Version truth:** `src/rag_mcp/__about__.py`; never bump the version in `pyproject.toml`
 
 For full documentation, see `docs/issue-branch-workflow.md`.
+
+## Unattended Workflow (opt-in)
+
+An opt-in second workflow for feature/fix work: an interactive setup, then
+an unattended in-branch loop modeled on the mock-cli-framework workflow.
+It replaces the stop gates and the per-phase/per-commit user approvals
+with a single user-granted entry (you flip the session into auto mode);
+everything else in the Enforced Workflow stands.
+
+**Entry (interactive).** You describe a fix or enhancement, or point at a
+GitHub issue (`gh issue view`). The agent investigates and asks until
+everything needed is in hand. Unattended mode starts only on your explicit
+direction — the agent never self-enters.
+
+**Branch setup (interactive, user-directed).**
+
+One-time prerequisite, first unattended run in this repo:
+`git config extensions.worktreeConfig true` (per-worktree config
+requires it).
+
+1. Main checkout: `scripts/issue-branch create <type> <issue-number> <short-slug>`
+   — creates `dev/<issue>-<short-slug>` and commits the dev version as the
+   branch's first commit.
+2. `git switch main`, then
+   `git worktree add ../rag-mcp-<issue>-<short-slug> dev/<issue>-<short-slug>`.
+3. Move the session into the worktree; it becomes the working directory.
+4. In the worktree: `git config --worktree commit.gpgsign false` (commits
+   must not prompt in auto mode), then a worktree-local venv:
+   `python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"`
+   (`run-tests.sh` prefers the local `.venv`).
+5. `git submodule update --init` if the `scripts/` symlinks dangle —
+   worktrees do not auto-checkout submodules. Needed only for the
+   issue-branch tooling, not the loop itself.
+
+**Unattended run (session in auto mode).**
+
+1. Write the spec (`docs/<topic>-spec.md`: objective, locked decisions,
+   test plan, process, amendment ledger) and commit it via the commit
+   subagent. The spec is authored during the run, not pre-approved; amend
+   it via its ledger when a decision changes. The spec never lies.
+2. Plan small chunks — one behavior each, each independently checkable.
+3. Per chunk:
+   - RED: tests first, via the test subagent (`./scripts/run-tests.sh -q`).
+     Failures must be assertion failures from missing behavior — not
+     collection errors, typos, or broken tests.
+   - Commit the failing tests via the commit subagent (scope: the test
+     files).
+   - Implement the chunk; smallest correct change.
+   - Verify: `./scripts/run-tests.sh -q` (test subagent) plus
+     `pre-commit run --all-files`.
+   - Commit the implementation via the commit subagent.
+4. User-facing docs follow the code: README.md,
+   `docs/configuration-spec.md`, `CHANGELOG.md` `[Unreleased]`,
+   `AGENTS.md` when guidance changes.
+
+**Standing rules during the unattended run:**
+
+- Every commit goes through the commit subagent; never `git commit`
+  yourself. Per-commit approval is the standing auto-mode entry.
+- Never modify an existing committed test to make code pass. If the change
+  would require altering an existing test's contract, stop the run and
+  flag it at handoff.
+- Never edit feature code from the main checkout; never change signing
+  config globally or in the main checkout.
+- Never push; never pass `--skip-tests`/`--skip-changelog`; no merges,
+  tags, or releases; version truth stays in `src/rag_mcp/__about__.py`.
+
+**Handoff.** The agent stops and reports: branch, worktree path, commit
+list, final test and pre-commit results, spec location, and the finish
+steps.
+
+**Finish (user only).** From the main checkout:
+`git worktree remove ../rag-mcp-<issue>-<short-slug>` →
+`git switch dev/<issue>-<short-slug>` → `scripts/issue-branch finish`
+(test gate, rebase, changelog promotion, dev-suffix strip, `--no-ff` merge,
+tag) → `scripts/deletebranch`, back on `main`.
