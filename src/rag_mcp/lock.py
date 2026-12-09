@@ -4,7 +4,7 @@ Every acquisition is a non-blocking try; nothing ever waits on the lock.
 The kernel owns liveness: the advisory lock (flock on POSIX, LockFileEx on
 Windows) is released by the OS when the holder dies, so a leftover lock
 file is inert and presence never means held. The contract is pinned in
-``docs/write-lock-spec.md``.
+``docs/archive/2026-11-22-write-lock-spec.md``.
 """
 
 from __future__ import annotations
