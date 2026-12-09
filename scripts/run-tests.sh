@@ -12,8 +12,15 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Virtual environment path
-VENV_PATH="$HOME/.virtualenvs/rag-mcp"
+# Virtual environment path: a project-local .venv (e.g. a feature worktree's)
+# wins, so tests always run against this checkout's code; otherwise the
+# shared virtualenv.
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [ -d "$PROJECT_ROOT/.venv" ]; then
+    VENV_PATH="$PROJECT_ROOT/.venv"
+else
+    VENV_PATH="$HOME/.virtualenvs/rag-mcp"
+fi
 
 # Check if virtualenv exists
 if [ ! -d "$VENV_PATH" ]; then
