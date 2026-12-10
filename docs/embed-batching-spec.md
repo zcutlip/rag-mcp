@@ -73,6 +73,7 @@ archival record, per project convention):
 | D7 | The startup sync runs in a **daemon thread** started after the `start:` line and before `mcp.run()`; it reuses `_make_sync_fn` (same `try_write_lock` + `sync_directory` contract as a watcher tick). Lock held → existing `startup sync skipped: write lock held` line; success → existing `startup sync: <counts>` line; failure → D5 line. `mcp.run()` is never blocked and never aborted by a startup sync error. The recovery path for a failed startup sync is the first watcher tick (or a restart). |
 | D8 | The optional half-size retry is **not implemented**. "Log that the fallback ran" needs a logging channel the embeddings/sync seam does not have (lifecycle logging is `_LogSink`'s), and D5's message already names the setting to tune. If it is ever wanted, it is a new spec. |
 | D9 | Out of scope: `add_documents` batching (a manual call with more than 64 documents still sends one embed request) and `query_documents` (single text; no batch concern). |
+| D10 | **SIGTERM hard exit.** The SIGTERM handler keeps raising `SystemExit(128+SIGTERM)` (pinned handler contract). But a `SystemExit` unwinding out of a **live** `mcp.run()` skips the SDK's anyio threadpool teardown: a non-daemon worker thread stays blocked on the stdin read, and the interpreter shutdown joins it forever (`threading._shutdown`). So `main()`'s `finally`, after emitting the `shutdown:` line and closing the sink, checks `sys.exception()`: if a `SystemExit` with code `128+SIGTERM` is in flight, it exits via `os._exit(128+SIGTERM)`. The shutdown line is emitted first (per-line flush). Normal exits (clean `mcp.run()` return, other exceptions, and in-process tests with mocked `mcp.run()`, where no `SystemExit` is in flight) proceed through regular interpreter shutdown. Discovered in e2e (chunk 7): pre-fix main exits on SIGTERM in 0.0 s; the branch hung 60+ s (faulthandler dump: main thread in `threading._shutdown`'s join, one surviving "AnyIO worker thread" in `anyio/_backends/_asyncio.py` `WorkerThread.run`). |
 
 **D6 skip predicate (pinned).** In `sync_directory`, per file:
 
@@ -174,6 +175,17 @@ lifecycle logging on:
 3. Resume: SIGTERM the server mid-sync, restart → the count-aware skip converges it; no finished file is re-embedded.
 4. No-op restart: clean restart → all `unchanged`.
 
+**Chunk 7a — SIGTERM hard exit (spec amendment; discovered during chunk 7)**
+(`tests/test_server.py`, additive; subprocess pattern per
+`test_lock_integration.py`):
+- `test_main_sigterm_exits_without_hanging` — spawns a real `rag_mcp.server`
+  subprocess (tmp project, empty corpus, `watch = false`, logging on,
+  `RAG_MCP_*` env isolated with a minimal global config via
+  `RAG_MCP_CONFIG`), waits for the `start:` line, sends SIGTERM; asserts the
+  process exits within 15 s with code `128+SIGTERM` and the log contains
+  `shutdown: reason=SIGTERM`. RED: the unpatched child hangs after the
+  shutdown line and the test fails on its timeout assertion.
+
 ## Sanctioned amendments to committed tests (user-approved 2026-12-09)
 
 - `test_server.py::test_main_logs_start_startup_and_shutdown` — start-line format (chunk 3); startup-line threading and order (chunk 4).
@@ -203,3 +215,4 @@ All other committed tests are untouched; in particular every existing
 
 | # | Date | Amendment |
 |---|------|-----------|
+| 1 | 2026-12-09 | D10 added: `main()` hard-exits via `os._exit(128+SIGTERM)` when a `SystemExit(128+SIGTERM)` is in flight, after the shutdown line — a `SystemExit` unwinding out of a live `mcp.run()` leaves an anyio worker thread the interpreter shutdown joins forever (e2e SIGTERM probe: pre-fix exits in 0.0 s, branch hung 60+ s). New test `test_server.py::test_main_sigterm_exits_without_hanging` (subprocess). No locked test contract is amended: the handler still raises `SystemExit(128+SIGTERM)`, and in-process tests mock `mcp.run()` so no `SystemExit` is in flight and the hard exit is never reached. |
