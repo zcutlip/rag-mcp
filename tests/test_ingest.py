@@ -1,5 +1,5 @@
 """Tests for rag_mcp.ingest module."""
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import ollama
 import pytest
