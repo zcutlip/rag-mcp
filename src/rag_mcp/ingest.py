@@ -8,6 +8,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+import ollama
 import yaml
 
 from rag_mcp.embeddings import get_embeddings
@@ -128,9 +129,12 @@ def sync_directory(
 ) -> dict[str, int]:
     """Incrementally sync markdown files under `directory` into `collection`.
 
-    New/changed files are chunked, embedded, and upserted. Unchanged files
-    (same content hash) are skipped. Files no longer present on disk have
-    their chunks deleted.
+    New/changed files are chunked, embedded in batches of `batch_size`, and
+    upserted per batch. A batch rejected by Ollama raises RuntimeError naming
+    the batch and the settings to lower; earlier batches' chunks stay in the
+    store and deletions are deferred until the whole pass succeeds. Unchanged
+    files (same content hash and same stored chunk count) are skipped. Files
+    no longer present on disk have their chunks deleted.
 
     Frontmatter is stripped before chunking and stored as metadata.
     """
@@ -167,17 +171,24 @@ def sync_directory(
         prior_chunks = existing_by_source.get(source, [])
         prior_hash = prior_chunks[0]["content_hash"] if prior_chunks else None
 
-        # Check if we need to re-index (hash changed OR frontmatter metadata missing)
+        # Check if we need to re-index (hash changed, chunk count changed, or
+        # frontmatter metadata missing)
         needs_reindex = (prior_hash != digest)
         if not needs_reindex and prior_chunks:
-            # Check if any chunk is missing frontmatter metadata (migration case)
-            has_frontmatter = bool(frontmatter)  # Current file has frontmatter
-            chunks_have_frontmatter = any(
-                "title" in chunk or "url" in chunk or "tags" in chunk
-                for chunk in prior_chunks
-            )
-            if has_frontmatter and not chunks_have_frontmatter:
+            # The skip is chunk-count-aware as well: a batch boundary can split
+            # one file's chunks, so a partially upserted file matches on hash
+            # but is missing its tail chunks and must re-index (issue #7).
+            if len(prior_chunks) != len(chunk_text(stripped_text)):
                 needs_reindex = True
+            else:
+                # Check if any chunk is missing frontmatter metadata (migration case)
+                has_frontmatter = bool(frontmatter)  # Current file has frontmatter
+                chunks_have_frontmatter = any(
+                    "title" in chunk or "url" in chunk or "tags" in chunk
+                    for chunk in prior_chunks
+                )
+                if has_frontmatter and not chunks_have_frontmatter:
+                    needs_reindex = True
 
         if not needs_reindex:
             counts["unchanged"] += 1
@@ -231,14 +242,28 @@ def sync_directory(
             ids_to_delete.extend(c["id"] for c in chunks)
             counts["deleted"] += 1
 
-    if staged_ids:
-        embeddings = get_embeddings(staged_docs, embeddings_host, embeddings_model)
+    total_batches = (len(staged_ids) + batch_size - 1) // batch_size
+    for batch_index in range(total_batches):
+        start = batch_index * batch_size
+        stop = start + batch_size
+        batch_docs = staged_docs[start:stop]
+        try:
+            batch_embeddings = get_embeddings(
+                batch_docs, embeddings_host, embeddings_model
+            )
+        except ollama.ResponseError as err:
+            raise RuntimeError(
+                f"embed batch {batch_index + 1}/{total_batches} "
+                f"({len(batch_docs)} chunks) rejected by Ollama: {err}. "
+                "Try lowering [embeddings] batch_size or "
+                "RAG_MCP_EMBEDDINGS_BATCH_SIZE."
+            ) from err
         store.upsert(
             collection=collection,
-            documents=staged_docs,
-            embeddings=embeddings,
-            ids=staged_ids,
-            metadatas=staged_metadatas,
+            documents=batch_docs,
+            embeddings=batch_embeddings,
+            ids=staged_ids[start:stop],
+            metadatas=staged_metadatas[start:stop],
         )
     store.delete_ids(collection, ids_to_delete)
 
