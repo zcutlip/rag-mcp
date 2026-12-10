@@ -276,23 +276,36 @@ def test_main_config_error_exits_with_guidance(mock_get_config, capsys):
     assert "Traceback" not in captured.err
 
 
+@patch("rag_mcp.server.threading.Thread")
 @patch("rag_mcp.server.ingest.sync_directory")
 @patch("rag_mcp.server.mcp.run")
 @patch("rag_mcp.server.VectorStore")
 @patch("rag_mcp.server.get_config")
 def test_main_auto_ingest_forwards_host_model(
-    mock_get_config, mock_vectorstore, mock_run, mock_sync
+    mock_get_config, mock_vectorstore, mock_run, mock_sync, mock_thread
 ):
-    """main() startup auto-ingest forwards embeddings host/model to ingest.sync_directory."""
-    mock_get_config.return_value = _test_config()
+    """main() starts the startup sync as a background thread; its target
+    forwards embeddings host/model and batch_size to ingest.sync_directory."""
+    cfg = _test_config()
+    cfg.ingest_watch = False
+    cfg.ingest_watch_interval = 30
+    cfg.embeddings_batch_size = 64
+    mock_get_config.return_value = cfg
 
-    from rag_mcp.server import main
+    from rag_mcp.server import _run_startup_sync, main
 
     main([])
+    mock_thread.assert_called_once()
+    assert mock_thread.call_args.kwargs["daemon"] is True
+    assert mock_thread.call_args.kwargs["target"] is _run_startup_sync
+    sync_fn, sink = mock_thread.call_args.kwargs["args"]
+    mock_thread.return_value.start.assert_called_once()
+    _run_startup_sync(sync_fn, sink)
     mock_sync.assert_called_once()
     _, kwargs = mock_sync.call_args
     assert kwargs["embeddings_host"] == "http://localhost:11434"
     assert kwargs["embeddings_model"] == "nomic-embed-text"
+    assert kwargs["batch_size"] == 64
 
 
 @patch("rag_mcp.server.threading.Thread")
@@ -303,18 +316,23 @@ def test_main_auto_ingest_forwards_host_model(
 def test_main_starts_watcher_thread(
     mock_get_config, mock_vectorstore, mock_run, mock_sync, mock_thread
 ):
-    """main() starts one daemon watcher thread after auto-ingest when watch is on."""
+    """main() starts the startup-sync thread first, then the daemon watcher,
+    when watch is on."""
     cfg = _test_config()
     cfg.ingest_watch = True
     cfg.ingest_watch_interval = 30
+    cfg.embeddings_batch_size = 64
     mock_get_config.return_value = cfg
 
-    from rag_mcp.server import main
+    from rag_mcp.server import _run_startup_sync, _watch_loop, main
 
     main([])
-    mock_thread.assert_called_once()
-    assert mock_thread.call_args.kwargs["daemon"] is True
-    mock_thread.return_value.start.assert_called_once()
+    assert mock_thread.call_count == 2
+    startup_call, watcher_call = mock_thread.call_args_list
+    assert startup_call.kwargs["target"] is _run_startup_sync
+    assert startup_call.kwargs["daemon"] is True
+    assert watcher_call.kwargs["target"] is _watch_loop
+    assert watcher_call.kwargs["daemon"] is True
 
 
 @patch("rag_mcp.server.threading.Thread")
@@ -325,16 +343,20 @@ def test_main_starts_watcher_thread(
 def test_main_watch_disabled_starts_no_thread(
     mock_get_config, mock_vectorstore, mock_run, mock_sync, mock_thread
 ):
-    """main() starts no watcher when ingest.watch is False."""
+    """main() starts exactly one thread (the startup sync) when watch is off."""
     cfg = _test_config()
     cfg.ingest_watch = False
     cfg.ingest_watch_interval = 30
+    cfg.embeddings_batch_size = 64
     mock_get_config.return_value = cfg
 
-    from rag_mcp.server import main
+    from rag_mcp.server import _run_startup_sync, main
 
     main([])
-    mock_thread.assert_not_called()
+    mock_thread.assert_called_once()
+    assert mock_thread.call_args.kwargs["target"] is _run_startup_sync
+    assert mock_thread.call_args.kwargs["daemon"] is True
+    mock_thread.return_value.start.assert_called_once()
 
 
 @patch("rag_mcp.server.threading.Thread")
@@ -783,13 +805,22 @@ def test_install_sigterm_handler_records_reason_and_exits():
 
 @patch("rag_mcp.server._LogSink")
 @patch("rag_mcp.server.ingest.sync_directory")
+@patch("rag_mcp.server.threading.Thread")
 @patch("rag_mcp.server.mcp.run")
 @patch("rag_mcp.server.VectorStore")
 @patch("rag_mcp.server.get_config")
 def test_main_logs_start_startup_and_shutdown(
-    mock_get_config, mock_vectorstore, mock_run, mock_sync, mock_sink_cls
+    mock_get_config,
+    mock_vectorstore,
+    mock_run,
+    mock_thread,
+    mock_sync,
+    mock_sink_cls,
 ):
-    """main() logs the start config, startup sync counts, then shutdown; sink closes."""
+    """main() logs the start config, defers the startup sync to a background
+    thread, then logs shutdown; invoking the captured thread target emits the
+    startup sync line. The line set is pinned by membership — the thread line
+    vs shutdown order is nondeterministic under a mocked mcp.run()."""
     cfg = _test_config()
     cfg.ingest_watch = False
     cfg.ingest_watch_interval = 30
@@ -806,9 +837,14 @@ def test_main_logs_start_startup_and_shutdown(
         "unchanged": 180,
     }
 
-    from rag_mcp.server import main
+    from rag_mcp.server import _run_startup_sync, main
 
     main([])
+
+    mock_thread.assert_called_once()
+    assert mock_thread.call_args.kwargs["target"] is _run_startup_sync
+    assert mock_thread.call_args.kwargs["daemon"] is True
+    sync_fn, thread_sink = mock_thread.call_args.kwargs["args"]
 
     mock_sink_cls.assert_called_once()
     sink_args = mock_sink_cls.call_args.args
@@ -823,10 +859,11 @@ def test_main_logs_start_startup_and_shutdown(
         "collection='docs' watch=False watch_interval=30 "
         "embed_batch_size=64"
     )
-    assert texts[2] == (
-        "startup sync: added=2 updated=0 deleted=1 unchanged=180"
-    )
     assert texts[-1] == "shutdown: reason=exit"
+
+    _run_startup_sync(sync_fn, thread_sink)
+    texts = [call.args[0] for call in sink.emit.call_args_list]
+    assert "startup sync: added=2 updated=0 deleted=1 unchanged=180" in texts
     sink.close.assert_called_once()
 
 
@@ -1148,6 +1185,7 @@ def test_delete_collection_lock_free_deletes(
 @patch("rag_mcp.server.get_persist_dir")
 @patch("rag_mcp.server._LogSink")
 @patch("rag_mcp.server.ingest.sync_directory")
+@patch("rag_mcp.server.threading.Thread")
 @patch("rag_mcp.server.mcp.run")
 @patch("rag_mcp.server.VectorStore")
 @patch("rag_mcp.server.get_config")
@@ -1155,15 +1193,16 @@ def test_main_startup_lock_held_skips_sync(
     mock_get_config,
     mock_vectorstore,
     mock_run,
+    mock_thread,
     mock_sync,
     mock_sink_cls,
     mock_get_persist_dir,
     tmp_path,
 ):
-    """With the lock held at startup, main() skips the auto-ingest and logs
-    exactly one skip line."""
+    """With the lock held, the startup-sync target logs exactly one skip line
+    and never calls sync_directory."""
     from rag_mcp.lock import write_lock_path
-    from rag_mcp.server import main
+    from rag_mcp.server import _run_startup_sync, main
 
     cfg = _test_config()
     cfg.ingest_watch = False
@@ -1171,6 +1210,7 @@ def test_main_startup_lock_held_skips_sync(
     cfg.logging_path = "/tmp/rag.log"
     cfg.chroma_persist_dir = "/tmp/project/.chroma"
     cfg.ingest_dir = "/tmp/project/docs"
+    cfg.embeddings_batch_size = 64
     mock_get_config.return_value = cfg
     persist = tmp_path / "persist"
     persist.mkdir()
@@ -1180,6 +1220,10 @@ def test_main_startup_lock_held_skips_sync(
     holder.acquire(timeout=0)
     try:
         main([])
+        mock_thread.assert_called_once()
+        assert mock_thread.call_args.kwargs["target"] is _run_startup_sync
+        sync_fn, sink = mock_thread.call_args.kwargs["args"]
+        _run_startup_sync(sync_fn, sink)
     finally:
         holder.release()
 
@@ -1193,6 +1237,7 @@ def test_main_startup_lock_held_skips_sync(
 @patch("rag_mcp.server.get_persist_dir")
 @patch("rag_mcp.server._LogSink")
 @patch("rag_mcp.server.ingest.sync_directory")
+@patch("rag_mcp.server.threading.Thread")
 @patch("rag_mcp.server.mcp.run")
 @patch("rag_mcp.server.VectorStore")
 @patch("rag_mcp.server.get_config")
@@ -1200,15 +1245,16 @@ def test_main_startup_lock_free_syncs_and_releases(
     mock_get_config,
     mock_vectorstore,
     mock_run,
+    mock_thread,
     mock_sync,
     mock_sink_cls,
     mock_get_persist_dir,
     tmp_path,
 ):
-    """With the lock free, main() emits the unchanged startup sync line and
-    the lock is released after the call."""
+    """With the lock free, invoking the startup-sync target emits the startup
+    sync line and the lock is released after the call."""
     from rag_mcp.lock import write_lock_path
-    from rag_mcp.server import main
+    from rag_mcp.server import _run_startup_sync, main
 
     cfg = _test_config()
     cfg.ingest_watch = False
@@ -1216,6 +1262,7 @@ def test_main_startup_lock_free_syncs_and_releases(
     cfg.logging_path = "/tmp/rag.log"
     cfg.chroma_persist_dir = "/tmp/project/.chroma"
     cfg.ingest_dir = "/tmp/project/docs"
+    cfg.embeddings_batch_size = 64
     mock_get_config.return_value = cfg
     mock_sync.return_value = {
         "added": 2,
@@ -1228,11 +1275,72 @@ def test_main_startup_lock_free_syncs_and_releases(
     mock_get_persist_dir.return_value = str(persist)
 
     main([])
+    mock_thread.assert_called_once()
+    assert mock_thread.call_args.kwargs["target"] is _run_startup_sync
+    sync_fn, sink = mock_thread.call_args.kwargs["args"]
+    _run_startup_sync(sync_fn, sink)
+
+    mock_sync.assert_called_once()
+    texts = [
+        call.args[0] for call in mock_sink_cls.return_value.emit.call_args_list
+    ]
+    assert (
+        texts.count("startup sync: added=2 updated=0 deleted=1 unchanged=180")
+        == 1
+    )
+    probe = filelock.FileLock(write_lock_path(str(persist)))
+    probe.acquire(timeout=5)
+    probe.release()
+
+
+@patch("rag_mcp.server.get_persist_dir")
+@patch("rag_mcp.server._LogSink")
+@patch("rag_mcp.server.ingest.sync_directory")
+@patch("rag_mcp.server.threading.Thread")
+@patch("rag_mcp.server.mcp.run")
+@patch("rag_mcp.server.VectorStore")
+@patch("rag_mcp.server.get_config")
+def test_main_startup_sync_failure_logs_and_keeps_serving(
+    mock_get_config,
+    mock_vectorstore,
+    mock_run,
+    mock_thread,
+    mock_sync,
+    mock_sink_cls,
+    mock_get_persist_dir,
+    tmp_path,
+):
+    """A failing startup sync logs the D5 line from the thread target, does not
+    escape it, and main() still reaches mcp.run() (the server keeps serving)."""
+    from rag_mcp.server import _run_startup_sync, main
+
+    failure = RuntimeError(
+        "embed batch 1/3 (2 chunks) rejected by Ollama: "
+        "too many tokens (status code: 400). "
+        "Try lowering [embeddings] batch_size or "
+        "RAG_MCP_EMBEDDINGS_BATCH_SIZE."
+    )
+    cfg = _test_config()
+    cfg.ingest_watch = False
+    cfg.ingest_watch_interval = 30
+    cfg.logging_path = "/tmp/rag.log"
+    cfg.chroma_persist_dir = "/tmp/project/.chroma"
+    cfg.ingest_dir = "/tmp/project/docs"
+    cfg.embeddings_batch_size = 64
+    mock_get_config.return_value = cfg
+    mock_sync.side_effect = failure
+    persist = tmp_path / "persist"
+    persist.mkdir()
+    mock_get_persist_dir.return_value = str(persist)
+
+    main([])
+    mock_run.assert_called_once()
+    mock_thread.assert_called_once()
+    assert mock_thread.call_args.kwargs["target"] is _run_startup_sync
+    sync_fn, sink = mock_thread.call_args.kwargs["args"]
+    _run_startup_sync(sync_fn, sink)  # must not raise
 
     texts = [
         call.args[0] for call in mock_sink_cls.return_value.emit.call_args_list
     ]
-    assert texts[2] == "startup sync: added=2 updated=0 deleted=1 unchanged=180"
-    probe = filelock.FileLock(write_lock_path(str(persist)))
-    probe.acquire(timeout=5)
-    probe.release()
+    assert texts.count(f"startup sync failed: {failure}") == 1
