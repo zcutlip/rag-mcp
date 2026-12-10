@@ -859,3 +859,106 @@ def test_project_root_is_cwd_without_project_file(monkeypatch, tmp_path):
 
     cfg = config.load_config(environ={"RAG_MCP_CHROMA_PERSIST_DIR": str(db)})
     assert cfg.project_root == str(work.resolve())
+
+
+def test_load_config_embeddings_batch_size_default(monkeypatch, tmp_path):
+    """embeddings.batch_size defaults to 64 when unset."""
+    _no_default_config(monkeypatch, tmp_path)
+    _no_project_config(monkeypatch, tmp_path)
+    db = tmp_path / "db"
+    _write_project_config(tmp_path, f'[chroma]\npersist_dir = "{db}"\n')
+    monkeypatch.chdir(tmp_path)
+
+    cfg = config.load_config(environ={})
+    assert cfg.embeddings_batch_size == 64
+
+
+def test_project_embeddings_batch_size_parsed(monkeypatch, tmp_path):
+    """Project [embeddings] batch_size is parsed from .rag-mcp.toml."""
+    _no_default_config(monkeypatch, tmp_path)
+    _no_project_config(monkeypatch, tmp_path)
+    db = tmp_path / "db"
+    _write_project_config(
+        tmp_path,
+        f'[embeddings]\nbatch_size = 32\n[chroma]\npersist_dir = "{db}"\n',
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cfg = config.load_config(environ={})
+    assert cfg.embeddings_batch_size == 32
+
+
+def test_global_embeddings_batch_size_parsed(monkeypatch, tmp_path):
+    """Global config.toml [embeddings] batch_size is used (machine-level setting)."""
+    _no_default_config(monkeypatch, tmp_path)
+    _no_project_config(monkeypatch, tmp_path)
+    db = tmp_path / "db"
+    global_path = _write_global_config(
+        tmp_path,
+        '[embeddings]\nbatch_size = 16\n',
+    )
+    _write_project_config(tmp_path, f'[chroma]\npersist_dir = "{db}"\n')
+    monkeypatch.chdir(tmp_path)
+
+    cfg = config.load_config(config_path=str(global_path), environ={})
+    assert cfg.embeddings_batch_size == 16
+
+
+def test_project_batch_size_overrides_global_and_env_overrides_all(monkeypatch, tmp_path):
+    """Precedence: default < global < project < RAG_MCP_EMBEDDINGS_BATCH_SIZE."""
+    _no_default_config(monkeypatch, tmp_path)
+    _no_project_config(monkeypatch, tmp_path)
+    db = tmp_path / "db"
+    global_path = _write_global_config(
+        tmp_path,
+        '[embeddings]\nbatch_size = 16\n',
+    )
+    _write_project_config(
+        tmp_path,
+        f'[embeddings]\nbatch_size = 32\n[chroma]\npersist_dir = "{db}"\n',
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cfg = config.load_config(config_path=str(global_path), environ={})
+    assert cfg.embeddings_batch_size == 32
+
+    cfg = config.load_config(
+        config_path=str(global_path),
+        environ={"RAG_MCP_EMBEDDINGS_BATCH_SIZE": "64"},
+    )
+    assert cfg.embeddings_batch_size == 64
+    assert isinstance(cfg.embeddings_batch_size, int)
+
+
+def test_env_batch_size_invalid_values_raise(monkeypatch, tmp_path):
+    """RAG_MCP_EMBEDDINGS_BATCH_SIZE must parse to a positive integer."""
+    _no_default_config(monkeypatch, tmp_path)
+    _no_project_config(monkeypatch, tmp_path)
+    db = tmp_path / "db"
+    _write_project_config(tmp_path, f'[chroma]\npersist_dir = "{db}"\n')
+    monkeypatch.chdir(tmp_path)
+
+    for bad in ["0", "-3", "abc"]:
+        with pytest.raises(ValueError, match="embeddings.batch_size"):
+            config.load_config(
+                environ={"RAG_MCP_EMBEDDINGS_BATCH_SIZE": bad}
+            )
+
+
+def test_project_batch_size_invalid_values_raise(monkeypatch, tmp_path):
+    """[embeddings] batch_size must be a positive integer (zero, negative, non-int raise)."""
+    _no_default_config(monkeypatch, tmp_path)
+    _no_project_config(monkeypatch, tmp_path)
+    db = tmp_path / "db"
+    monkeypatch.chdir(tmp_path)
+
+    for bad_toml in (
+        f'[embeddings]\nbatch_size = 0\n[chroma]\npersist_dir = "{db}"\n',
+        f'[embeddings]\nbatch_size = -3\n[chroma]\npersist_dir = "{db}"\n',
+        f'[embeddings]\nbatch_size = "ten"\n[chroma]\npersist_dir = "{db}"\n',
+        f'[embeddings]\nbatch_size = 2.5\n[chroma]\npersist_dir = "{db}"\n',
+        f'[embeddings]\nbatch_size = true\n[chroma]\npersist_dir = "{db}"\n',
+    ):
+        _write_project_config(tmp_path, bad_toml)
+        with pytest.raises(ValueError, match="embeddings.batch_size"):
+            config.load_config(environ={})
