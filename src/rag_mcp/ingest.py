@@ -124,6 +124,7 @@ def sync_directory(
     embeddings_host: str,
     embeddings_model: str,
     patterns: list[str] | None = None,
+    batch_size: int = 64,
 ) -> dict[str, int]:
     """Incrementally sync markdown files under `directory` into `collection`.
 

@@ -17,6 +17,7 @@ class Config:
     ingest_dir: str | None
     ingest_collection: str
     project_root: str
+    embeddings_batch_size: int = 64
     ingest_patterns: list[str] | None = None
     ingest_watch: bool = True
     ingest_watch_interval: int = 30
@@ -26,6 +27,7 @@ class Config:
 
 DEFAULT_EMBEDDINGS_HOST = "http://localhost:11434"
 DEFAULT_EMBEDDINGS_MODEL = "nomic-embed-text"
+DEFAULT_EMBED_BATCH_SIZE = 64
 DEFAULT_INGEST_COLLECTION = "default"
 DEFAULT_INGEST_WATCH_INTERVAL = 30
 DEFAULT_LOGGING_PATH = ".rag-mcp.log"

@@ -403,6 +403,11 @@ def _make_sync_fn(store: VectorStore, config: Any):
     return _sync
 
 
+def _run_startup_sync(sync_fn, sink=None) -> None:
+    """Scaffold placeholder: the backgrounded startup sync thread target (issue #7)."""
+    raise NotImplementedError("backgrounded startup sync (issue #7)")
+
+
 def _watch_loop(
     sync, interval: int, sleep_fn, cancel: threading.Event, sink=None
 ) -> None:
