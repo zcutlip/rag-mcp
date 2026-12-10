@@ -406,8 +406,23 @@ def _make_sync_fn(store: VectorStore, config: Any):
 
 
 def _run_startup_sync(sync_fn, sink=None) -> None:
-    """Scaffold placeholder: the backgrounded startup sync thread target (issue #7)."""
-    raise NotImplementedError("backgrounded startup sync (issue #7)")
+    """Thread target for the backgrounded startup sync (issue #7).
+
+    Runs the same sync callable as a watcher tick (write lock plus
+    sync_directory) and emits the startup lifecycle line: success counts,
+    the skip line when the write lock is held, or the failure line. A
+    failure never escapes the thread — the server keeps serving, and the
+    first watcher tick (or a restart) retries the sync.
+    """
+    try:
+        result = sync_fn()
+    except Exception as exc:  # noqa: BLE001 — a failed sync must not kill the server
+        _emit(sink, f"startup sync failed: {exc}")
+        return
+    if result is _SKIP_TICK:
+        _emit(sink, "startup sync skipped: write lock held")
+        return
+    _emit(sink, f"startup sync: {_format_sync_counts(result)}")
 
 
 def _watch_loop(
@@ -518,19 +533,11 @@ def main(argv: list[str] | None = None) -> None:
     shutdown_state = {"reason": "exit"}
     _install_sigterm_handler(shutdown_state)
     if config.ingest_dir:
-        with try_write_lock(get_persist_dir()) as lock:
-            if lock is None:
-                _emit(sink, "startup sync skipped: write lock held")
-            else:
-                result = ingest.sync_directory(
-                    store,
-                    config.ingest_dir,
-                    collection=config.ingest_collection,
-                    embeddings_host=config.embeddings_host,
-                    embeddings_model=config.embeddings_model,
-                    patterns=config.ingest_patterns,
-                )
-                _emit(sink, f"startup sync: {_format_sync_counts(result)}")
+        threading.Thread(
+            target=_run_startup_sync,
+            args=(_make_sync_fn(store, config), sink),
+            daemon=True,
+        ).start()
         if config.ingest_watch:
             _start_watcher(
                 _make_sync_fn(store, config),
