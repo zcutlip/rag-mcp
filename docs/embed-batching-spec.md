@@ -69,26 +69,37 @@ archival record, per project convention):
 | D3 | The `start:` lifecycle line gains `embed_batch_size=<n>` (the effective value, always, even at the default), appended after `watch_interval`. |
 | D4 | A batch rejection in any sync pass raises, from `ingest.sync_directory`, a `RuntimeError` with the pinned message: `embed batch <i>/<m> (<n> chunks) rejected by Ollama: <error>. Try lowering [embeddings] batch_size or RAG_MCP_EMBEDDINGS_BATCH_SIZE.` — `<i>`/`<m>` 1-based batch index/total, `<n>` the batch's chunk count, `<error>` the `ollama.ResponseError`'s `str()` (which includes `(status code: <code>)`). Only `ollama.ResponseError` is wrapped; other exceptions propagate unchanged. |
 | D5 | Lifecycle line for a failed startup sync (emitted by the startup thread; the server keeps serving): `startup sync failed: <exception str>`. Composed with D4: `startup sync failed: embed batch 12/42 (64 chunks) rejected by Ollama: <error>. Try lowering [embeddings] batch_size or RAG_MCP_EMBEDDINGS_BATCH_SIZE.` The watcher's failure line (`watch sync failed: {exc!r}`) is untouched. |
-| D6 | Each batch is embedded, then upserted, then the next batch starts (consecutive `batch_size` slices of the staged chunk lists; one `get_embeddings` + one `store.upsert` per batch). The **skip predicate becomes chunk-count-aware** (below) — the hash check alone is not resume-safe, because a batch boundary can split one file's chunks: a file whose last batch never upserted would otherwise match `prior_hash == digest` via chunk 0 and be skipped with its tail missing forever. A failed pass raises before `store.delete_ids` runs (deletions recompute on the next pass), as today. |
+| D6 | Each batch is embedded, then upserted, then the next batch starts (consecutive `batch_size` slices of the staged chunk lists; one `get_embeddings` + one `store.upsert` per batch). The **skip predicate became resume-safe** (pinned below) — a single-chunk hash check is not resume-safe, because a batch boundary can split one file's chunks: a file whose last batch never upserted would otherwise match on the first checked chunk's hash and be skipped with its tail missing forever (the all-chunks form and why it is needed are pinned below; see amendment ledger #3). A failed pass raises before `store.delete_ids` runs (deletions recompute on the next pass), as today. |
 | D7 | The startup sync runs in a **daemon thread** started after the `start:` line and before `mcp.run()`; it reuses `_make_sync_fn` (same `try_write_lock` + `sync_directory` contract as a watcher tick). Lock held → existing `startup sync skipped: write lock held` line; success → existing `startup sync: <counts>` line; failure → D5 line. `mcp.run()` is never blocked and never aborted by a startup sync error. The recovery path for a failed startup sync is the first watcher tick (or a restart). |
 | D8 | The optional half-size retry is **not implemented**. "Log that the fallback ran" needs a logging channel the embeddings/sync seam does not have (lifecycle logging is `_LogSink`'s), and D5's message already names the setting to tune. If it is ever wanted, it is a new spec. |
 | D9 | Out of scope: `add_documents` batching (a manual call with more than 64 documents still sends one embed request) and `query_documents` (single text; no batch concern). |
-| D10 | **SIGTERM hard exit.** The SIGTERM handler keeps raising `SystemExit(128+SIGTERM)` (pinned handler contract) and additionally records `signum` in the shutdown-state dict. But a `SystemExit` unwinding out of a **live** `mcp.run()` can skip the SDK's anyio threadpool teardown: a non-daemon worker thread stays blocked on the stdin read, and the interpreter shutdown joins it forever (racy — e2e probes hung 3/3, isolated test runs 4/5, while pre-fix main exits in 0.0 s). So `main()`'s `finally`, after emitting the `shutdown:` line and closing the sink, exits via `os._exit(128+SIGTERM)` only when **both**: the real handler ran (`shutdown_state["signum"]` present — the simulated in-process case never sets it) **and** a `SystemExit` with code `128+SIGTERM` is in flight (`sys.exception()`). The conjunction is what keeps the locked in-process test `test_server.py::test_main_shutdown_line_emitted_when_run_raises` green: it simulates a `SystemExit(143)` out of a mocked `mcp.run()` with the handler install patched, and its contract is that the `SystemExit` propagates with the `shutdown: reason=exit` line. The shutdown line is emitted first (per-line flush); normal exits proceed through regular interpreter shutdown. |
+| D10 | **SIGTERM hard exit.** The SIGTERM handler keeps raising `SystemExit(128+SIGTERM)` (pinned handler contract) and additionally records `signum` in the shutdown-state dict. But a `SystemExit` unwinding out of a **live** `mcp.run()` can skip the SDK's anyio threadpool teardown: a non-daemon worker thread stays blocked on the stdin read, and the interpreter shutdown joins it forever (racy — e2e probes hung 3/3, isolated test runs 4/5, while pre-fix main exits in 0.0 s). So `main()`'s `finally`, after emitting the `shutdown:` line and closing the sink, exits via `os._exit(128+SIGTERM)` only when **both**: the real handler ran (`shutdown_state["signum"]` present — the simulated in-process case never sets it) **and** a `SystemExit` with code `128+SIGTERM` is in flight (`sys.exception()`). The conjunction is what keeps the locked in-process test `test_server.py::test_main_shutdown_line_emitted_when_run_raises` green: it simulates a `SystemExit(143)` out of a mocked `mcp.run()` with the handler install patched, and its contract is that the `SystemExit` propagates with the `shutdown: reason=exit` line. The shutdown line is emitted first (per-line flush); normal exits proceed through regular interpreter shutdown. A SIGTERM landing mid-upsert kills the write in flight; that is safe because a ChromaDB batch upsert is one SQLite transaction (it commits or rolls back), the OS releases the write lock on exit, and the D6 resume predicate re-indexes whatever the interrupted pass left partial. |
 
 **D6 skip predicate (pinned).** In `sync_directory`, per file:
 
 ```python
 new_chunks = chunk_text(stripped_text)          # computed before the skip check
 needs_reindex = (
-    prior_hash != digest
+    not prior_chunks
+    or any(c["content_hash"] != digest for c in prior_chunks)
     or len(prior_chunks) != len(new_chunks)
 )
 ```
 
-plus the existing frontmatter-migration OR, unchanged. The contentless-file
-branch moves above chunking (its outcomes are identical in either order).
-Every existing test corpus is fully synced, where stored count equals
-computed count, so the predicate is behavior-identical for them.
+plus the existing frontmatter-migration OR, unchanged. The predicate
+compares **every** stored chunk's hash, not one chunk's: a single-chunk
+check is fooled by a partially re-indexed *changed* file whose old and new
+versions have the same chunk count — a pass killed after its early batches
+upserted leaves the early chunks at the new digest and the tail at the old,
+and both the hash (via the first checked chunk) and the count match, so the
+file would be skipped with a stale tail forever. The all-chunks form is also
+order-independent: `get_all_metadata()`'s return order is unspecified, and
+the pre-amendment pin implicitly assumed chunk 0 comes first. Every existing
+test corpus is fully synced — every chunk of a file carries that file's
+digest, and stored count equals computed count — so the predicate is
+behavior-identical for them. (Amendment ledger #3 supersedes the
+pre-amendment pin of `prior_hash != digest` from `prior_chunks[0]` or a
+count mismatch.)
 
 ## Pinned names, signatures, formats
 
@@ -140,6 +151,7 @@ House style: explicit `environ` mappings, module-level mock patches, real
 - `test_sync_embed_batch_failure_raises_with_pinned_message` — mocked embed raises `ResponseError("too many tokens", 400)` on the 2nd batch → `RuntimeError` matching the D4 format (batch `2/3`, chunk count, both setting names, `(status code: 400)`).
 - `test_sync_failed_batch_keeps_earlier_batches` — batch 2 of 3 fails → the store holds only batch-1 chunks; deletions did not run.
 - `test_sync_partial_upsert_resume` — a 3-chunk file at `batch_size=2`: batch 2 (the file's tail chunk) fails; a second run (embeds now succeed) re-indexes the partial file fully and converges; a third run is a no-op (no embed calls, `unchanged=1`). Pins the D6 count-aware predicate.
+- `test_sync_changed_file_partial_upsert_resumes` — a changed file whose old and new versions have the same chunk count; the kill state is simulated by upserting only the file's early chunks with the new digest; the next pass must re-index (not skip) and every stored chunk must carry the new digest. Pins the D6 all-chunks predicate (amendment #3).
 
 **Chunk 3 — server wiring** (`tests/test_server.py`, `tests/test_ingest_watch.py`):
 - Sanctioned amendment: `test_make_sync_fn_passes_ingest_args` — the stub config gains `embeddings_batch_size=64` and the expected call gains `batch_size=64`.
@@ -217,3 +229,4 @@ All other committed tests are untouched; in particular every existing
 |---|------|-----------|
 | 1 | 2026-12-09 | D10 added: `main()` hard-exits via `os._exit(128+SIGTERM)` when a `SystemExit(128+SIGTERM)` is in flight, after the shutdown line — a `SystemExit` unwinding out of a live `mcp.run()` leaves an anyio worker thread the interpreter shutdown joins forever (e2e SIGTERM probe: pre-fix exits in 0.0 s, branch hung 60+ s). New test `test_server.py::test_main_sigterm_exits_without_hanging` (subprocess). No locked test contract is amended: the handler still raises `SystemExit(128+SIGTERM)`, and in-process tests mock `mcp.run()` so no `SystemExit` is in flight and the hard exit is never reached. |
 | 2 | 2026-12-09 | D10 refined: the hard exit is gated on the real handler having run — the handler now also records `state["signum"]`, and the `finally` requires that key **and** the in-flight `SystemExit(128+SIGTERM)`. The first implementation (in-flight `SystemExit` alone) killed the pytest process at the locked test `test_main_shutdown_line_emitted_when_run_raises`, which simulates a `SystemExit(143)` out of a mocked `mcp.run()` with the handler install patched; that test's contract (exception propagates, `shutdown: reason=exit` emitted) is unchanged and stays green. |
+| 3 | 2026-12-10 | D6 refined (pre-merge review feedback): the skip predicate now requires **every** stored chunk for a source to carry the current digest, not just the first checked chunk's hash. The chunk-0 form left a stale-tail hole for a *changed* file whose old and new versions have the same chunk count: a pass killed after its early batches upserted left chunk 0 at the new digest and the tail at the old, and both the hash (via chunk 0) and the count matched, so the next pass skipped the file with the tail stale forever. The all-chunks form also removes the implicit ordering assumption on `get_all_metadata()` (unspecified return order; the chunk-0 check assumed chunk 0 comes first). New test `test_ingest.py::test_sync_changed_file_partial_upsert_resumes` (same-count edit, kill state simulated, second pass must re-index and converge). Every existing test corpus is fully synced — one digest per file across all chunks — so no existing test changes behavior. D10 also records that a SIGTERM mid-upsert is safe (batch upsert is one SQLite transaction; the OS releases the lock; the D6 resume predicate re-indexes the partial file). |
