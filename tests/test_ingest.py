@@ -437,3 +437,61 @@ def test_sync_partial_upsert_resume(tmp_path):
         )
     assert result == {"added": 0, "updated": 0, "deleted": 0, "unchanged": 1}
     assert _fake_embeddings.calls == []
+
+
+def test_sync_changed_file_partial_upsert_resumes(tmp_path):
+    """A changed file whose old and new versions have the same chunk count is
+    re-indexed on the next pass after a pass that died having upserted only
+    its early chunks — the skip predicate compares every stored chunk's hash,
+    not just the first (issue #7 review; amendment ledger #3)."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    old = "a" * 8000  # 3 chunks
+    new = "b" * 8000  # 3 chunks: same count, different content
+    (docs_dir / "a.md").write_text(old)
+
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    _fake_embeddings.calls = []
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        result = sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+            batch_size=2,
+        )
+    assert result == {"added": 1, "updated": 0, "deleted": 0, "unchanged": 0}
+    assert file_hash(old) != file_hash(new)
+
+    # Simulate the re-index pass for the changed file dying after the batch
+    # carrying chunk 0 upserted: chunk 0 carries the NEW digest, the tail
+    # still carries the old one.
+    (docs_dir / "a.md").write_text(new)
+    store.upsert(
+        "test",
+        documents=[chunk_text(new)[0]],
+        embeddings=[[0.1, 0.2]],
+        ids=["a.md::0"],
+        metadatas=[
+            {"source": "a.md", "content_hash": file_hash(new), "chunk_index": 0}
+        ],
+    )
+
+    _fake_embeddings.calls = []
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        result = sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+            batch_size=2,
+        )
+    # Not unchanged: the file must re-index, and every stored chunk must end
+    # with the new digest (no stale tail).
+    assert result == {"added": 0, "updated": 1, "deleted": 0, "unchanged": 0}
+    assert [len(docs) for docs in _fake_embeddings.calls] == [2, 1]
+    meta = store.get_all_metadata("test")
+    assert sorted(meta["ids"]) == ["a.md::0", "a.md::1", "a.md::2"]
+    assert all(m["content_hash"] == file_hash(new) for m in meta["metadatas"])
