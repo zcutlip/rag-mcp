@@ -133,8 +133,9 @@ def sync_directory(
     upserted per batch. A batch rejected by Ollama raises RuntimeError naming
     the batch and the settings to lower; earlier batches' chunks stay in the
     store and deletions are deferred until the whole pass succeeds. Unchanged
-    files (same content hash and same stored chunk count) are skipped. Files
-    no longer present on disk have their chunks deleted.
+    files (every stored chunk at the current content hash and the same stored
+    chunk count) are skipped. Files no longer present on disk have their
+    chunks deleted.
 
     Frontmatter is stripped before chunking and stored as metadata.
     """
@@ -169,11 +170,16 @@ def sync_directory(
         # Hash the stripped content (not raw)
         digest = file_hash(stripped_text)
         prior_chunks = existing_by_source.get(source, [])
-        prior_hash = prior_chunks[0]["content_hash"] if prior_chunks else None
+        prior_hash_ok = bool(prior_chunks) and all(
+            c["content_hash"] == digest for c in prior_chunks
+        )
 
-        # Check if we need to re-index (hash changed, chunk count changed, or
-        # frontmatter metadata missing)
-        needs_reindex = (prior_hash != digest)
+        # Check if we need to re-index (any chunk's hash differs, chunk count
+        # changed, or frontmatter metadata missing). Every chunk's hash is
+        # compared: a pass killed mid-re-index leaves the early chunks at the
+        # new digest and the tail at the old, and a single-chunk check would
+        # skip that file with a stale tail (issue #7 review, spec #3).
+        needs_reindex = not prior_hash_ok
         if not needs_reindex and prior_chunks:
             # The skip is chunk-count-aware as well: a batch boundary can split
             # one file's chunks, so a partially upserted file matches on hash
