@@ -230,6 +230,7 @@ def sync() -> str:
             embeddings_host=config.embeddings_host,
             embeddings_model=config.embeddings_model,
             patterns=config.ingest_patterns,
+            batch_size=config.embeddings_batch_size,
         )
     return (
         f"Synced '{config.ingest_dir}' into collection '{config.ingest_collection}': "
@@ -398,6 +399,7 @@ def _make_sync_fn(store: VectorStore, config: Any):
                 embeddings_host=config.embeddings_host,
                 embeddings_model=config.embeddings_model,
                 patterns=config.ingest_patterns,
+                batch_size=config.embeddings_batch_size,
             )
 
     return _sync
@@ -510,7 +512,8 @@ def main(argv: list[str] | None = None) -> None:
         f"ingest_dir='{ingest_display}' "
         f"collection='{config.ingest_collection}' "
         f"watch={config.ingest_watch} "
-        f"watch_interval={config.ingest_watch_interval}",
+        f"watch_interval={config.ingest_watch_interval} "
+        f"embed_batch_size={config.embeddings_batch_size}",
     )
     shutdown_state = {"reason": "exit"}
     _install_sigterm_handler(shutdown_state)
