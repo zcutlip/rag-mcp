@@ -363,18 +363,24 @@ def _emit(sink: _LogSink | None, text: str) -> None:
         sink.emit(text)
 
 
-def _install_sigterm_handler(state: dict[str, str]) -> None:
+def _install_sigterm_handler(state: dict[str, object]) -> None:
     """Log-and-exit on SIGTERM so the shutdown line always fires.
 
-    The handler records the reason and re-raises as ``SystemExit`` with the
-    conventional 128+signum status, so a SIGTERM death never masquerades
-    as a clean exit. The ``try/finally`` around ``mcp.run()`` in
-    :func:`main` prints the line. Only SIGKILL stays silent — nothing can
-    catch it. Installed from ``main()`` only, never at module import.
+    The handler records the reason and the signum, then re-raises as
+    ``SystemExit`` with the conventional 128+signum status, so a SIGTERM
+    death never masquerades as a clean exit. The ``signum`` key is the
+    marker that the real handler ran: ``main()``'s ``finally`` only
+    hard-exits (``os._exit``, D10) when it is present, so in-process tests
+    that simulate a ``SystemExit`` out of a mocked ``mcp.run()`` without a
+    real signal keep the exception propagating. The ``try/finally`` around
+    ``mcp.run()`` in :func:`main` prints the line. Only SIGKILL stays
+    silent — nothing can catch it. Installed from ``main()`` only, never
+    at module import.
     """
 
     def _on_sigterm(signum: int, frame: object) -> None:
         state["reason"] = "SIGTERM"
+        state["signum"] = signum
         raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _on_sigterm)
@@ -549,6 +555,21 @@ def main(argv: list[str] | None = None) -> None:
     finally:
         _emit(sink, f"shutdown: reason={shutdown_state['reason']}")
         sink.close()
+        in_flight = sys.exception()
+        if (
+            shutdown_state.get("signum") == signal.SIGTERM
+            and isinstance(in_flight, SystemExit)
+            and in_flight.code == 128 + signal.SIGTERM
+        ):
+            # The SystemExit unwinding out of a live mcp.run() can skip the
+            # SDK's anyio threadpool teardown: a worker thread blocked on
+            # the stdin read survives, and the interpreter shutdown joins
+            # it forever (racy — see the e2e SIGTERM probe). Only the real
+            # handler records signum; a SystemExit(143) simulated in
+            # process (mocked mcp.run) must keep propagating. The shutdown
+            # line is flushed by this point, so the only clean escape is a
+            # hard exit with the conventional status (D10).
+            os._exit(128 + signal.SIGTERM)
 
 
 if __name__ == "__main__":
