@@ -1,7 +1,10 @@
 """Tests for rag_mcp.ingest module."""
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
-from rag_mcp.ingest import chunk_text, sync_directory
+import ollama
+import pytest
+
+from rag_mcp.ingest import chunk_text, file_hash, sync_directory
 from rag_mcp.store import VectorStore
 
 EMBEDDINGS_HOST = "http://localhost:11434"
@@ -24,7 +27,11 @@ def test_chunk_text_splits_long_text_with_overlap():
 
 
 def _fake_embeddings(texts, host, model):
+    _fake_embeddings.calls.append(texts)
     return [[0.1, 0.2] for _ in texts]
+
+
+_fake_embeddings.calls = []
 
 
 def test_sync_first_time(tmp_path):
@@ -225,3 +232,208 @@ def test_sync_empty_file_converges(tmp_path):
     assert second == {"added": 0, "updated": 0, "deleted": 0, "unchanged": 1}
     mock_emb.assert_not_called()
     assert store.get_all_metadata("test")["ids"] == []
+
+
+def test_sync_batches_embeddings_by_batch_size(tmp_path):
+    """Staged chunks embed in consecutive batch_size slices, one upsert per batch."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "a.md").write_text("a" * 8000)  # 3 chunks
+    (docs_dir / "b.md").write_text("b" * 4400)  # 2 chunks
+
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    _fake_embeddings.calls = []
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        with patch("rag_mcp.store.VectorStore.upsert") as mock_upsert:
+            result = sync_directory(
+                store,
+                str(docs_dir),
+                collection="test",
+                embeddings_host=EMBEDDINGS_HOST,
+                embeddings_model=EMBEDDINGS_MODEL,
+                batch_size=2,
+            )
+
+    assert result == {"added": 2, "updated": 0, "deleted": 0, "unchanged": 0}
+    assert [len(docs) for docs in _fake_embeddings.calls] == [2, 2, 1]
+    assert mock_upsert.call_count == 3
+    assert [len(c.kwargs["ids"]) for c in mock_upsert.call_args_list] == [2, 2, 1]
+    first_batch_sources = [
+        m["source"] for m in mock_upsert.call_args_list[0].kwargs["metadatas"]
+    ]
+    assert first_batch_sources == ["a.md", "a.md"]
+
+
+def test_sync_small_corpus_single_embed_call(tmp_path):
+    """At the default batch size a small corpus still makes exactly one embed call."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "a.md").write_text("short text\n" * 100)
+
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    _fake_embeddings.calls = []
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+        )
+
+    assert len(_fake_embeddings.calls) == 1
+
+
+def test_sync_embed_batch_failure_raises_with_pinned_message(tmp_path):
+    """A rejected batch raises RuntimeError naming the batch, its size, and both settings."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "a.md").write_text("a" * 16000)  # 5 chunks
+
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    boom = ollama.ResponseError("too many tokens", 400)
+    with patch(
+        "rag_mcp.ingest.get_embeddings",
+        side_effect=[
+            [[0.1, 0.2], [0.1, 0.2]],
+            boom,
+        ],
+    ):
+        with pytest.raises(RuntimeError) as exc_info:
+            sync_directory(
+                store,
+                str(docs_dir),
+                collection="test",
+                embeddings_host=EMBEDDINGS_HOST,
+                embeddings_model=EMBEDDINGS_MODEL,
+                batch_size=2,
+            )
+
+    message = str(exc_info.value)
+    assert "embed batch 2/3" in message
+    assert "(2 chunks)" in message
+    assert "rejected by Ollama" in message
+    assert "too many tokens (status code: 400)" in message
+    assert "[embeddings] batch_size" in message
+    assert "RAG_MCP_EMBEDDINGS_BATCH_SIZE" in message
+
+
+def test_sync_failed_batch_keeps_earlier_batches(tmp_path):
+    """When a later batch fails, earlier batches' chunks are already in the store and
+    deletions of files removed from disk have not run."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "a.md").write_text("a" * 16000)  # 5 chunks
+
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+            batch_size=2,
+        )
+
+    meta = store.get_all_metadata("test")
+    assert sorted(meta["ids"]) == [f"a.md::{i}" for i in range(5)]
+
+    (docs_dir / "gone.md").write_text("delete me")
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+            batch_size=2,
+        )
+    meta = store.get_all_metadata("test")
+    assert sorted(meta["ids"]) == sorted(
+        ["gone.md::0"] + [f"a.md::{i}" for i in range(5)]
+    )
+
+    (docs_dir / "gone.md").unlink()
+    (docs_dir / "c.md").write_text("c" * 16000)  # 5 chunks: batches (2, 2, 1)
+    with patch(
+        "rag_mcp.ingest.get_embeddings",
+        side_effect=[
+            [[0.1, 0.2], [0.1, 0.2]],
+            ollama.ResponseError("too many tokens", 400),
+        ],
+    ):
+        with pytest.raises(RuntimeError):
+            sync_directory(
+                store,
+                str(docs_dir),
+                collection="test",
+                embeddings_host=EMBEDDINGS_HOST,
+                embeddings_model=EMBEDDINGS_MODEL,
+                batch_size=2,
+            )
+
+    meta = store.get_all_metadata("test")
+    assert "c.md::0" in meta["ids"]
+    assert "c.md::1" in meta["ids"]
+    assert "gone.md::0" in meta["ids"]
+    assert all(f"a.md::{i}" in meta["ids"] for i in range(5))
+
+
+def test_sync_partial_upsert_resume(tmp_path):
+    """A file whose tail batch never upserted is re-indexed on the next pass, then
+    converges — the skip predicate is chunk-count-aware, not hash-only."""
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir()
+    (docs_dir / "a.md").write_text("a" * 8000)  # 3 chunks
+
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    boom = ollama.ResponseError("too many tokens", 400)
+    with patch(
+        "rag_mcp.ingest.get_embeddings",
+        side_effect=[
+            [[0.1, 0.2], [0.1, 0.2]],
+            boom,
+        ],
+    ):
+        with pytest.raises(RuntimeError):
+            sync_directory(
+                store,
+                str(docs_dir),
+                collection="test",
+                embeddings_host=EMBEDDINGS_HOST,
+                embeddings_model=EMBEDDINGS_MODEL,
+                batch_size=2,
+            )
+
+    meta = store.get_all_metadata("test")
+    assert sorted(meta["ids"]) == ["a.md::0", "a.md::1"]
+    assert meta["metadatas"][0]["content_hash"] == file_hash("a" * 8000)
+
+    _fake_embeddings.calls = []
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        result = sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+            batch_size=2,
+        )
+    assert result == {"added": 0, "updated": 1, "deleted": 0, "unchanged": 0}
+    assert [len(docs) for docs in _fake_embeddings.calls] == [2, 1]
+    meta = store.get_all_metadata("test")
+    assert sorted(meta["ids"]) == ["a.md::0", "a.md::1", "a.md::2"]
+
+    _fake_embeddings.calls = []
+    with patch("rag_mcp.ingest.get_embeddings", side_effect=_fake_embeddings):
+        result = sync_directory(
+            store,
+            str(docs_dir),
+            collection="test",
+            embeddings_host=EMBEDDINGS_HOST,
+            embeddings_model=EMBEDDINGS_MODEL,
+            batch_size=2,
+        )
+    assert result == {"added": 0, "updated": 0, "deleted": 0, "unchanged": 1}
+    assert _fake_embeddings.calls == []
