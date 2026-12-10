@@ -233,6 +233,19 @@ def load_config(
     embeddings_host = environ.get("RAG_MCP_EMBEDDINGS_HOST", embeddings["host"])
     embeddings_model = environ.get("RAG_MCP_EMBEDDINGS_MODEL", embeddings["model"])
 
+    # Embed batch size: defaults, merged [embeddings] table, env override.
+    # Validation shares the watch-interval semantics (positive integer only).
+    if "RAG_MCP_EMBEDDINGS_BATCH_SIZE" in environ:
+        embeddings_batch_size = _parse_watch_interval(
+            environ["RAG_MCP_EMBEDDINGS_BATCH_SIZE"], "embeddings.batch_size"
+        )
+    elif "batch_size" in embeddings:
+        embeddings_batch_size = _parse_watch_interval(
+            embeddings["batch_size"], "embeddings.batch_size"
+        )
+    else:
+        embeddings_batch_size = DEFAULT_EMBED_BATCH_SIZE
+
     chroma = project_data.get("chroma", {})
     ingest = project_data.get("ingest", {})
 
@@ -346,6 +359,7 @@ def load_config(
     return Config(
         embeddings_host=embeddings_host,
         embeddings_model=embeddings_model,
+        embeddings_batch_size=embeddings_batch_size,
         chroma_persist_dir=persist_dir,
         ingest_dir=ingest_dir,
         ingest_collection=ingest_collection,
