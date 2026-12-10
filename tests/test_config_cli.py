@@ -11,6 +11,9 @@ GLOBAL_TEMPLATE = """\
 [embeddings]
 host = "http://localhost:11434"
 model = "nomic-embed-text"
+# Optional: max chunks per Ollama embed call. Lower it if your Ollama
+# setup rejects large batches.
+# batch_size = 64
 """
 
 PROJECT_TEMPLATE = """\
