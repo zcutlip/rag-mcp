@@ -92,6 +92,7 @@ def test_make_sync_fn_passes_ingest_args():
         embeddings_host="http://h",
         embeddings_model="m",
         ingest_patterns=["*.md"],
+        embeddings_batch_size=64,
     )
     sync_fn = server._make_sync_fn(store, cfg)
     with patch("rag_mcp.server.ingest.sync_directory") as mock_sync:
@@ -103,6 +104,7 @@ def test_make_sync_fn_passes_ingest_args():
         embeddings_host="http://h",
         embeddings_model="m",
         patterns=["*.md"],
+        batch_size=64,
     )
 
 
