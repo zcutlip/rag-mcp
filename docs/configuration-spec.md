@@ -1,6 +1,6 @@
 # Configuration Spec
 
-Status: shipped — the two-file model and the `[embeddings]` rename released in 1.0.0 (2026-08-19); `ingest.patterns` in 2.1.0, `[ingest] watch`/`watch_interval` in 2.2.0, and `[logging] path`/`enabled` with issue #6 (on `dev/6-sync-logging`, unreleased)
+Status: shipped — the two-file model and the `[embeddings]` rename released in 1.0.0 (2026-08-19); `ingest.patterns` in 2.1.0, `[ingest] watch`/`watch_interval` in 2.2.0, `[logging] path`/`enabled` with issue #6 (on `dev/6-sync-logging`, unreleased), and `[embeddings] batch_size` with issue #7 (unreleased)
 
 ## Objective
 
@@ -53,6 +53,7 @@ per-project data settings, with `RAG_MCP_*` env vars as overrides.
 | Discovery mechanism | Cwd walk-up only (no explicit env var) |
 | `[logging] path` | Project-local only; default `<root>/.rag-mcp.log`; env override `RAG_MCP_LOGGING_PATH`; relative resolves against the project root and must stay within it |
 | `[logging] enabled` | Project-local only; default `false` — lifecycle logging is opt-in; env override `RAG_MCP_LOGGING_ENABLED` |
+| `[embeddings] batch_size` | Global or project; default `64`; positive integer; env override `RAG_MCP_EMBEDDINGS_BATCH_SIZE`; both TOML- and env-originated errors report `embeddings.batch_size` |
 | Global `[logging]` | `ValueError` — unlike `[chroma]`/`[ingest]`, which are ignored in the global file |
 
 ## Config files
@@ -67,6 +68,9 @@ with `RAG_MCP_CONFIG`.
 [embeddings]
 host = "http://localhost:11434"
 model = "nomic-embed-text"
+# Optional: max chunks per Ollama embed call. Lower it if your Ollama
+# setup rejects large batches.
+# batch_size = 64
 ```
 
 ### Project `.rag-mcp.toml`
@@ -104,6 +108,7 @@ accepted. Add `.chroma/` (or whatever you chose) to `.gitignore`.
 | `RAG_MCP_CONFIG` | global file path |
 | `RAG_MCP_EMBEDDINGS_HOST` | `embeddings.host` (global or project) |
 | `RAG_MCP_EMBEDDINGS_MODEL` | `embeddings.model` (global or project) |
+| `RAG_MCP_EMBEDDINGS_BATCH_SIZE` | `embeddings.batch_size` (global or project) |
 | `RAG_MCP_CHROMA_PERSIST_DIR` | `chroma.persist_dir` (project only) |
 | `RAG_MCP_INGEST_DIR` | `ingest.directory` (project only) |
 | `RAG_MCP_INGEST_COLLECTION` | `ingest.collection` (project only) |
@@ -118,6 +123,7 @@ Precedence: defaults < global `<embeddings>` < project file < env vars.
 
 - `embeddings.host` — valid URL, scheme `http`/`https`
 - `embeddings.model` — non-empty string
+- `embeddings.batch_size` — optional int, global or project, default `64`; must be a positive integer (zero, negative, non-int, float, bool → `ValueError`); env must parse to a positive integer; both TOML- and env-originated errors report `embeddings.batch_size`
 - `ingest.collection` — non-empty string
 - `chroma.persist_dir` — required; `~`-expanded; relative paths resolve
   against project root and must stay within it
