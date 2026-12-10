@@ -3,6 +3,9 @@ import asyncio
 import os
 import re
 import signal
+import subprocess
+import sys
+import time
 from unittest.mock import MagicMock, patch
 
 import filelock
@@ -1344,3 +1347,74 @@ def test_main_startup_sync_failure_logs_and_keeps_serving(
         call.args[0] for call in mock_sink_cls.return_value.emit.call_args_list
     ]
     assert texts.count(f"startup sync failed: {failure}") == 1
+
+
+def test_main_sigterm_exits_without_hanging(tmp_path):
+    """SIGTERM a live server: after the shutdown line the process must exit
+    with 128+SIGTERM within the limit — the SystemExit unwinding must not
+    leave an anyio worker thread the interpreter shutdown joins forever
+    (D10)."""
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "corpus").mkdir()
+    (project / ".rag-mcp.toml").write_text(
+        "[chroma]\n"
+        'persist_dir = "./.chroma"\n'
+        "\n"
+        "[ingest]\n"
+        'directory = "./corpus"\n'
+        'collection = "sigterm"\n'
+        "watch = false\n"
+        "\n"
+        "[logging]\n"
+        "enabled = true\n"
+        'path = "./.rag-mcp.log"\n'
+    )
+    global_cfg = tmp_path / "global.toml"
+    global_cfg.write_text("[embeddings]\n")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("RAG_MCP_")}
+    env["RAG_MCP_CONFIG"] = str(global_cfg)
+    log = project / ".rag-mcp.log"
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "rag_mcp.server"],
+        cwd=project,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        started = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _, err = proc.communicate()
+                raise AssertionError(
+                    f"server exited before SIGTERM: rc={proc.returncode} "
+                    f"err={err}"
+                )
+            if log.exists() and " start:" in log.read_text():
+                started = True
+                break
+            time.sleep(0.05)
+        assert started, "server never emitted its start: line"
+
+        proc.send_signal(signal.SIGTERM)
+        try:
+            rc = proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+            raise AssertionError(
+                "server did not exit within 15 s of SIGTERM "
+                "(interpreter shutdown hung on a surviving thread)"
+            )
+        assert rc == 128 + signal.SIGTERM, f"exit code {rc}"
+        text = log.read_text()
+        assert "shutdown: reason=SIGTERM" in text, text
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
