@@ -11,6 +11,15 @@ class VectorStore:
     def __init__(self, persist_dir: str) -> None:
         self._client = chromadb.PersistentClient(path=persist_dir)
 
+    def close(self) -> None:
+        """Release the underlying chromadb client and its file descriptors.
+
+        A PersistentClient holds its SQLite handles (main, WAL, SHM) until
+        closed, and garbage collection releases nothing. Idempotent —
+        chromadb tracks the closed state.
+        """
+        self._client.close()
+
     def get_or_create_collection(self, name: str) -> chromadb.Collection:
         return self._client.get_or_create_collection(name=name)
 

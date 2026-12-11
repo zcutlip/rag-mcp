@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.2] - 2026-12-10
+
+### Added
+
+- `[embeddings] batch_size` (TOML) and `RAG_MCP_EMBEDDINGS_BATCH_SIZE` (env) —
+  max chunks per Ollama embed call, default `64`; the `start:` lifecycle line
+  reports the effective value as `embed_batch_size=<n>`.
+- `rag-mcp-config init`'s global template now carries a commented
+  `batch_size` example.
+
+### Fixed
+
+- Startup auto-ingest over a large corpus no longer kills the server when
+  Ollama rejects an oversized single embed call (issue #7). Sync passes now
+  embed and upsert in consecutive batches (default 64), so a rejection degrades
+  to a failed batch: earlier batches persist, and the next pass resumes from
+  the stored hashes. The startup sync itself runs in a background thread — the
+  MCP handshake completes immediately, and a failed startup sync logs
+  `startup sync failed: …` (naming the failing batch and the setting to tune)
+  while the server keeps serving; the first watcher tick retries it.
+
 ## [2.3.1.post0] - 2026-11-23
 
 ### _Chore_

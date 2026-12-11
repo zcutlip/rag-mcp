@@ -1,4 +1,7 @@
 """Tests for rag_mcp.store module."""
+import os
+import sys
+
 import pytest
 
 from rag_mcp.store import VectorStore
@@ -73,3 +76,30 @@ def test_store_query_empty_collection(tmp_path):
     assert results["ids"] == [[]] or results["ids"] == []
     assert results["distances"] == [[]] or results["distances"] == []
     assert results["metadatas"] == [[]] or results["metadatas"] == []
+
+
+def _fd_count() -> int:
+    """Number of file descriptors open in this process (macOS and Linux)."""
+    if sys.platform.startswith("linux"):
+        return len(os.listdir("/proc/self/fd"))
+    return len(os.listdir("/dev/fd"))
+
+
+def test_store_close_releases_file_descriptors(tmp_path):
+    """close() releases the store's file descriptors: at least half of the
+    store's fd growth is released (process-lifetime chromadb handles may
+    legitimately outlive the store, so the count need not return to base)."""
+    base = _fd_count()
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    peak = _fd_count()
+    assert peak > base
+    store.close()
+    post = _fd_count()
+    assert post <= base + (peak - base) // 2
+
+
+def test_store_close_is_idempotent(tmp_path):
+    """Calling close() twice does not raise (chromadb tracks closed state)."""
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    store.close()
+    store.close()

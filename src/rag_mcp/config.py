@@ -17,6 +17,7 @@ class Config:
     ingest_dir: str | None
     ingest_collection: str
     project_root: str
+    embeddings_batch_size: int = 64
     ingest_patterns: list[str] | None = None
     ingest_watch: bool = True
     ingest_watch_interval: int = 30
@@ -26,6 +27,7 @@ class Config:
 
 DEFAULT_EMBEDDINGS_HOST = "http://localhost:11434"
 DEFAULT_EMBEDDINGS_MODEL = "nomic-embed-text"
+DEFAULT_EMBED_BATCH_SIZE = 64
 DEFAULT_INGEST_COLLECTION = "default"
 DEFAULT_INGEST_WATCH_INTERVAL = 30
 DEFAULT_LOGGING_PATH = ".rag-mcp.log"
@@ -231,6 +233,19 @@ def load_config(
     embeddings_host = environ.get("RAG_MCP_EMBEDDINGS_HOST", embeddings["host"])
     embeddings_model = environ.get("RAG_MCP_EMBEDDINGS_MODEL", embeddings["model"])
 
+    # Embed batch size: defaults, merged [embeddings] table, env override.
+    # Validation shares the watch-interval semantics (positive integer only).
+    if "RAG_MCP_EMBEDDINGS_BATCH_SIZE" in environ:
+        embeddings_batch_size = _parse_watch_interval(
+            environ["RAG_MCP_EMBEDDINGS_BATCH_SIZE"], "embeddings.batch_size"
+        )
+    elif "batch_size" in embeddings:
+        embeddings_batch_size = _parse_watch_interval(
+            embeddings["batch_size"], "embeddings.batch_size"
+        )
+    else:
+        embeddings_batch_size = DEFAULT_EMBED_BATCH_SIZE
+
     chroma = project_data.get("chroma", {})
     ingest = project_data.get("ingest", {})
 
@@ -344,6 +359,7 @@ def load_config(
     return Config(
         embeddings_host=embeddings_host,
         embeddings_model=embeddings_model,
+        embeddings_batch_size=embeddings_batch_size,
         chroma_persist_dir=persist_dir,
         ingest_dir=ingest_dir,
         ingest_collection=ingest_collection,

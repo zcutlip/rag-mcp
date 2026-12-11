@@ -81,6 +81,9 @@ Holds machine-level Ollama defaults only. Located at
 [embeddings]
 host = "http://localhost:11434"
 model = "nomic-embed-text"
+# Optional: max chunks per Ollama embed call. Lower it if your Ollama
+# setup rejects large batches.
+# batch_size = 64
 ```
 
 ### Project config (`.rag-mcp.toml`)
@@ -122,6 +125,7 @@ must be set in `.rag-mcp.toml` or via `RAG_MCP_CHROMA_PERSIST_DIR`.
 | `RAG_MCP_CONFIG` | platform config dir | Explicit global config file path |
 | `RAG_MCP_EMBEDDINGS_HOST` | `http://localhost:11434` | Embedding provider API endpoint |
 | `RAG_MCP_EMBEDDINGS_MODEL` | `nomic-embed-text` | Embedding model name |
+| `RAG_MCP_EMBEDDINGS_BATCH_SIZE` | `64` | Max chunks per Ollama embed call; positive integer |
 | `RAG_MCP_CHROMA_PERSIST_DIR` | required | ChromaDB persistence directory |
 | `RAG_MCP_INGEST_DIR` | unset (skip startup sync) | Directory of markdown files to auto-sync on server startup |
 | `RAG_MCP_INGEST_COLLECTION` | `default` | Collection to sync `RAG_MCP_INGEST_DIR` into |
@@ -152,6 +156,8 @@ rag-mcp[my-project:48213] startup sync: added=2 updated=0 deleted=0 unchanged=18
 ```
 
 Line types: `project=`, `start:`, `startup sync:`, `startup sync skipped:`,
+`startup sync failed:` (the startup sync runs in a background thread — the
+server keeps serving, and the first watcher tick retries),
 `watch sync:` (only on a tick that changed something), `watch sync skipped:`
 (write lock held by another process), `watch sync failed: {exc!r}`, and
 `shutdown: reason=exit|SIGTERM`. Idle ticks are silent, so a short
@@ -389,7 +395,7 @@ Delete a collection and all its documents.
 
 ### `sync`
 
-Re-sync the configured corpus into its collection. Reads `[ingest] directory` and `[ingest] collection` from `.rag-mcp.toml` (the single source of truth for the corpus). Safe to call repeatedly: new and changed files are chunked and (re-)embedded, unchanged files are skipped, and files removed from disk have their chunks removed from the collection. Setting `RAG_MCP_INGEST_DIR` (or `[ingest] directory`) also runs this automatically on server startup, and — unless `ingest.watch = false` / `RAG_MCP_INGEST_WATCH=false` — keeps it re-syncing in the background every `ingest.watch_interval` seconds (default 30) until the server shuts down. No parameters.
+Re-sync the configured corpus into its collection. Reads `[ingest] directory` and `[ingest] collection` from `.rag-mcp.toml` (the single source of truth for the corpus). Safe to call repeatedly: new and changed files are chunked and (re-)embedded, unchanged files are skipped, and files removed from disk have their chunks removed from the collection. Setting `RAG_MCP_INGEST_DIR` (or `[ingest] directory`) also runs this automatically on server startup (in a background thread, so the server answers the MCP handshake while it runs), and — unless `ingest.watch = false` / `RAG_MCP_INGEST_WATCH=false` — keeps it re-syncing in the background every `ingest.watch_interval` seconds (default 30) until the server shuts down. No parameters.
 
 **Parameters:** None — corpus is defined in config.
 
