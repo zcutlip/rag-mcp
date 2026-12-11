@@ -86,15 +86,16 @@ def _fd_count() -> int:
 
 
 def test_store_close_releases_file_descriptors(tmp_path):
-    """close() releases the client's file descriptors: the count drops
-    below the store's high-water mark (the suite must stay under the
-    stock macOS 256-fd default)."""
+    """close() releases the store's file descriptors: at least half of the
+    store's fd growth is released (process-lifetime chromadb handles may
+    legitimately outlive the store, so the count need not return to base)."""
     base = _fd_count()
     store = VectorStore(persist_dir=str(tmp_path / "chroma"))
     peak = _fd_count()
     assert peak > base
     store.close()
-    assert _fd_count() < peak
+    post = _fd_count()
+    assert post <= base + (peak - base) // 2
 
 
 def test_store_close_is_idempotent(tmp_path):
