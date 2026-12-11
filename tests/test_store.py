@@ -1,4 +1,7 @@
 """Tests for rag_mcp.store module."""
+import os
+import sys
+
 import pytest
 
 from rag_mcp.store import VectorStore
@@ -73,3 +76,29 @@ def test_store_query_empty_collection(tmp_path):
     assert results["ids"] == [[]] or results["ids"] == []
     assert results["distances"] == [[]] or results["distances"] == []
     assert results["metadatas"] == [[]] or results["metadatas"] == []
+
+
+def _fd_count() -> int:
+    """Number of file descriptors open in this process (macOS and Linux)."""
+    if sys.platform.startswith("linux"):
+        return len(os.listdir("/proc/self/fd"))
+    return len(os.listdir("/dev/fd"))
+
+
+def test_store_close_releases_file_descriptors(tmp_path):
+    """close() releases the client's file descriptors: the count drops
+    below the store's high-water mark (the suite must stay under the
+    stock macOS 256-fd default)."""
+    base = _fd_count()
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    peak = _fd_count()
+    assert peak > base
+    store.close()
+    assert _fd_count() < peak
+
+
+def test_store_close_is_idempotent(tmp_path):
+    """Calling close() twice does not raise (chromadb tracks closed state)."""
+    store = VectorStore(persist_dir=str(tmp_path / "chroma"))
+    store.close()
+    store.close()

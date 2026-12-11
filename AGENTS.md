@@ -136,7 +136,9 @@ Global TOML keys: `[embeddings] host`/`model`/`batch_size`. Project TOML keys: `
 **Testing patterns:**
 - Mock external dependencies at module level: `patch("rag_mcp.embeddings.ollama.embed")`, `patch("rag_mcp.server.get_store")`, `patch("rag_mcp.server.get_config")`, `patch("rag_mcp.server.get_embeddings")`
 - Use `tmp_path` fixture for ChromaDB filesystem isolation in store and ingest tests
-- Inline fixtures, no `conftest.py`
+- Fixtures inline in test modules; `tests/conftest.py` holds the autouse
+  VectorStore-cleanup fixture (unclosed chromadb clients leak ~6 fds each;
+  the suite's peak must stay under macOS's stock 256-fd default)
 - Flat test structure (functions, not classes)
 - Descriptive docstrings explain test intent
 - `pytest.raises(ValueError)` for validation errors
@@ -189,13 +191,13 @@ Global TOML keys: `[embeddings] host`/`model`/`batch_size`. Project TOML keys: `
 
 **Framework:** pytest
 
-**Test count:** 218 tests total
+**Test count:** 220 tests total
 - `test_config.py`: 64 tests (defaults, global+project+env precedence, cwd walk-up discovery, relative-path resolution, subpath constraint, `~` expansion, missing/invalid config files, invalid host/model, missing ingest dir, `get_config()` caching, ingest patterns, ingest watch/watch_interval validation, `[embeddings] batch_size` default/parse/precedence and strict validation, `project_root`, `[logging] path` resolution/validation and global-file rejection, `[logging] enabled` default-off plus file/env opt-in and strictness)
 - `test_config_cli.py`: 9 tests for `rag-mcp-config init` utility (writes both files, skips existing, mkdir parents, cwd-only project, help/unknown verb)
 - `test_embeddings.py`: 2 tests (empty input, success passes host/model)
 - `test_frontmatter.py`: 7 tests (YAML frontmatter parsing, stripping, invalid YAML handling)
 - `test_ingest_frontmatter.py`: 12 tests (frontmatter metadata storage, migration, incremental sync with frontmatter)
-- `test_store.py`: 5 tests (add+query, ID generation, validation, lifecycle, empty collection)
+- `test_store.py`: 7 tests (add+query, ID generation, validation, lifecycle, empty collection, close() releases file descriptors, close() idempotency)
 - `test_server.py`: 58 tests (add_documents, query_documents happy+empty, list_collections, delete_collection, empty documents, validation, main config error guidance, main auto-ingest forwards host/model, main watcher start gating, main --help/readme/unknown-command behavior, server metadata, rag://readme resource, tool descriptions, sync patterns wiring, sync tool + `_make_sync_fn` forward `batch_size`, `start:` line `embed_batch_size=`, backgrounded startup-sync thread + `startup sync failed:` containment, SIGTERM subprocess no-hang, `_instance_tag`, `_display_path`, sink stderr/file forms with `pid=`, rotation, warn-once degrade, disabled-sink no-op, `project=`/start/startup/shutdown lines, write-lock held/free/None pairs for add/sync/delete/startup)
 - `test_query_structured.py`: 8 tests (structured response format, compact mode, source deduplication, distance rounding, ranking)
 - `test_ingest.py`: 14 tests (chunking short/long text, first-time sync, noop re-sync, changed-file re-sync, deleted-file re-sync, per-batch embed calls, pinned batch-failure message with earlier batches persisting, count-aware partial-upsert resume, changed-file same-count partial re-index resume)
